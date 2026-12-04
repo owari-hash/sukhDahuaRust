@@ -1,4 +1,4 @@
-﻿use std::collections::HashMap;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use once_cell::sync::Lazy;
@@ -93,8 +93,19 @@ impl CameraManager {
     }
 
     pub fn mark_disconnected(&self, ip: &str) {
-        if let Ok(mut map) = self.handle_map.lock() {
-            map.remove(ip);
+        let old_handle = self
+            .handle_map
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(ip));
+        if let Some(h) = old_handle {
+            if !h.is_null() {
+                if let Ok(sdk) = DahuaSdk::load() {
+                    unsafe {
+                        let _ = (sdk.logout)(h);
+                    }
+                }
+            }
         }
         if let Ok(mut cams) = self.cameras.lock() {
             if let Some(cam) = cams.iter_mut().find(|c| c.ip == ip) {
@@ -440,6 +451,11 @@ impl CameraManager {
     }
 
     pub fn check_sdk_connections(&self) {
+        static UNREACHABLE_STREAK: once_cell::sync::Lazy<Mutex<HashMap<String, u32>>> =
+            once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
+        static RECONNECT_BACKOFF: once_cell::sync::Lazy<Mutex<HashMap<String, (u32, Instant)>>> =
+            once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
+
         let ips_to_check: Vec<String> = {
             self.cam_cfg.iter().map(|c| c.ip.clone()).collect()
         };
@@ -457,20 +473,60 @@ impl CameraManager {
             let reachable = match addr.parse::<std::net::SocketAddr>() {
                 Ok(sock_addr) => std::net::TcpStream::connect_timeout(
                     &sock_addr,
-                    std::time::Duration::from_millis(1500),
+                    std::time::Duration::from_millis(2500),
                 ).is_ok(),
                 Err(_) => false,
             };
 
             if !reachable {
-                if has_valid_handle {
+                let streak = {
+                    let mut m = UNREACHABLE_STREAK.lock().unwrap();
+                    let next = m.get(&ip).copied().unwrap_or(0) + 1;
+                    m.insert(ip.clone(), next);
+                    next
+                };
+                if has_valid_handle && streak >= 2 {
                     log::warn!("SDK HEARTBEAT | {ip} сүлжээнд холбогдохгүй байна (unreachable)");
                     self.mark_disconnected(&ip);
                 }
             } else {
+                if let Ok(mut m) = UNREACHABLE_STREAK.lock() {
+                    m.remove(&ip);
+                }
                 if !has_valid_handle {
+                    let should_wait = {
+                        let m = RECONNECT_BACKOFF.lock().unwrap();
+                        if let Some((fails, last_try)) = m.get(&ip) {
+                            let wait_secs = match fails {
+                                0 => 0,
+                                1 => 15,
+                                2 => 30,
+                                3 => 60,
+                                _ => 120,
+                            };
+                            last_try.elapsed().as_secs() < wait_secs
+                        } else {
+                            false
+                        }
+                    };
+                    if should_wait {
+                        continue;
+                    }
+
                     log::info!("SDK HEARTBEAT | {ip} сүлжээнд орж ирлээ, SDK холболт сэргээж байна...");
                     self.reconnect_single(&ip);
+
+                    let ok = self.handle_for_ip(&ip).map(|h| !h.is_null()).unwrap_or(false);
+                    if let Ok(mut m) = RECONNECT_BACKOFF.lock() {
+                        if ok {
+                            m.remove(&ip);
+                        } else {
+                            let prev = m.get(&ip).map(|(f, _)| *f).unwrap_or(0);
+                            m.insert(ip.clone(), (prev.saturating_add(1), Instant::now()));
+                        }
+                    }
+                } else if let Ok(mut m) = RECONNECT_BACKOFF.lock() {
+                    m.remove(&ip);
                 }
             }
         }
